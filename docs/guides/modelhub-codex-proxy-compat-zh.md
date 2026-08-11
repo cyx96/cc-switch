@@ -27,6 +27,16 @@ curl -fsSL https://github.com/lixinyao0722/cc-switch/releases/latest/download/in
 
 安装器会显示中文提示 `请输入 MODELHUB_AK（向管理员获取，输入内容不会显示）`。R6 将这次输入作为唯一凭据源：先写入 macOS Keychain 并回读，再用回读值更新 CC Switch ModelHub Provider 的 `auth.OPENAI_API_KEY`，LaunchAgent 则把同一凭据加载为当前登录会话的 `MODELHUB_AK`。launchd 环境加载后，安装器立即校验 Keychain、Provider API Key 与 `MODELHUB_AK` 均非空且完全一致；CC Switch 健康、黄金路由稳定后再校验一次，防止启动同步把 Provider 恢复为旧值。校验只比较一致性，不会把密钥写入进度提示、日志或命令输出；任何写入或校验失败都会触发自动回滚。写入 `/Applications` 时可能另行提示 Mac 管理员密码。
 
+### 手机 Remote Control
+
+CC Switch 的[官方登录保留攻略](./codex-official-auth-preservation-guide-zh.md)说明，要同时使用第三方 API 和 Codex 手机 Remote Control，需要保留 `~/.codex/auth.json` 中的官方登录态，并使用官方 App 与官方 CLI。
+
+旧版 ModelHub 安装模板虽然保留了 `auth.json`，也把 `CODEX_CLI_PATH` 指向已验签 ChatGPT App 的内置官方 CLI，但仍通过 `model_catalog_json` 覆盖官方模型目录。电脑端可以使用这份自定义目录，手机 Remote 新建会话时却可能被官方账号模型校验拒绝，返回 `model is not supported when using Codex with a ChatGPT account`。
+
+安装器现在只移除 `model_catalog_json`，恢复由官方 ChatGPT App / Codex CLI 管理模型目录。经过探测的输出上限、922K 上下文、自动压缩阈值和 429 重试配置保持不变。手机端选择的官方模型 ID（当前为 `gpt-5.6-sol`）原样进入 Mac，再由 CC Switch 以同名模型转发给 ModelHub。没有静态模型改名、默认降级或第二份会话记录。
+
+不使用自定义模型目录的链路已通过手机端新建 Remote 会话、继续对话以及 CC Switch 请求日志验收。前提是官方 ChatGPT 账号与当前 App 版本本身支持手机所选模型 ID，且 ModelHub 也存在同名模型；任一侧不支持时应明确报错，不静默切换模型。
+
 整体覆盖会替换新电脑原有的 Codex/CC Switch Provider 与偏好，但安装前状态可通过下方命令恢复。`~/.codex/auth.json` 与 ChatGPT 登录态不覆盖；Release 不包含 AK/OAuth、日志、请求/会话/用量记录或备份。本机绝对路径在包内统一为 `__USER_HOME__`，安装时替换为新电脑真实用户目录。
 
 如果 `/Applications/ChatGPT.app` 已存在，安装器只校验其 Bundle ID、OpenAI Team ID、arm64 主程序、严格代码签名及内置 Codex，不会下载或覆盖。任一校验失败都会阻断安装，并提示用户从 OpenAI 官方页面重新安装，避免把异常 App 当成受信运行时。
@@ -51,7 +61,6 @@ model_provider = "modelhub"
 model_reasoning_effort = "max"
 model_auto_compact_token_limit = 829_674
 model_context_window = 921_860
-model_catalog_json = "/Users/<current-user>/.codex/models-modelhub-1m.json"
 
 [model_providers.modelhub]
 name = "modelhub"
@@ -64,6 +73,8 @@ request_max_retries = 10
 stream_max_retries = 10
 retry_429 = true
 ```
+
+配置中不再设置 `model_catalog_json`，模型目录由官方 ChatGPT App / Codex CLI 管理；其余已探测配置保持不变。ModelHub 的输出上限与 429 重试同时由下方 Provider 级代理元数据兜底。
 
 Provider 元数据还承接 ModelHub 会话适配和同 Provider 429 重试：
 

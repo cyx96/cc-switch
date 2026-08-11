@@ -236,7 +236,9 @@ test_merge_preserves_unmanaged_sections() {
     '/Users/Test User'
 
   assert_contains "$case_dir/output.toml" 'model = "gpt-5.6-sol"'
-  assert_contains "$case_dir/output.toml" 'model_catalog_json = "/Users/Test User/.codex/models-modelhub-1m.json"'
+  assert_not_contains "$case_dir/output.toml" 'model_catalog_json'
+  assert_contains "$case_dir/output.toml" 'model_context_window = 921860'
+  assert_contains "$case_dir/output.toml" 'model_auto_compact_token_limit = 829674'
   assert_contains "$case_dir/output.toml" '# user heading'
   assert_contains "$case_dir/output.toml" '[plugins."browser@openai-bundled"]'
   assert_contains "$case_dir/output.toml" 'enabled = true'
@@ -261,7 +263,7 @@ test_merge_creates_config_from_empty_file() {
 
   assert_contains "$case_dir/output.toml" 'model_provider = "modelhub"'
   assert_contains "$case_dir/output.toml" '[model_providers.modelhub]'
-  assert_contains "$case_dir/output.toml" 'model_catalog_json = "/Users/Fresh User/.codex/models-modelhub-1m.json"'
+  assert_not_contains "$case_dir/output.toml" 'model_catalog_json'
   validate_merged_codex_config "$case_dir/output.toml" '/Users/Fresh User'
 }
 
@@ -276,7 +278,7 @@ test_merge_creates_config_when_source_is_missing() {
     '/Users/Fresh User'
 
   assert_contains "$case_dir/output.toml" 'model_provider = "modelhub"'
-  assert_contains "$case_dir/output.toml" 'model_catalog_json = "/Users/Fresh User/.codex/models-modelhub-1m.json"'
+  assert_not_contains "$case_dir/output.toml" 'model_catalog_json'
 }
 
 test_merge_replaces_only_active_modelhub_section() {
@@ -363,6 +365,7 @@ test_validate_rejects_unresolved_home_placeholder() {
   local case_dir="$TEST_TMP/validate-placeholder"
   mkdir -p "$case_dir"
   cp "$TEMPLATE" "$case_dir/unrendered.toml"
+  printf '%s\n' 'unresolved_path = "__USER_HOME__/file"' >>"$case_dir/unrendered.toml"
 
   assert_command_fails validate_merged_codex_config "$case_dir/unrendered.toml" '/Users/Test User'
 }
@@ -2537,9 +2540,11 @@ test_transaction_overwrites_golden_configuration_and_rolls_back() {
   assert_not_contains "$case_dir/home/.codex/config.toml" '[plugins."browser@openai-bundled"]'
   assert_not_contains "$case_dir/home/.codex/config.toml" 'approval_policy = "on-request"'
   assert_contains "$case_dir/home/.codex/config.toml" 'approval_policy = "never"'
-  assert_contains \
-    "$case_dir/home/.codex/config.toml" \
-    "model_catalog_json = \"$case_dir/home/.codex/models-modelhub-1m.json\""
+  assert_not_contains "$case_dir/home/.codex/config.toml" 'model_catalog_json'
+  assert_contains "$case_dir/home/.codex/config.toml" 'model_max_output_tokens = 128_000'
+  assert_contains "$case_dir/home/.codex/config.toml" 'model_auto_compact_token_limit = 829_674'
+  assert_contains "$case_dir/home/.codex/config.toml" 'model_context_window = 921_860'
+  assert_contains "$case_dir/home/.codex/config.toml" 'retry_429 = true'
   assert_equals "$(shasum -a 256 "$auth_path" | awk '{ print $1 }')" "$auth_before"
   assert_sql "$case_dir/home/.cc-switch/cc-switch.db" 'SELECT count(*) FROM providers' '1'
   assert_sql "$case_dir/home/.cc-switch/cc-switch.db" \
@@ -2960,8 +2965,14 @@ test_golden_db_builder_creates_minimal_public_snapshot() {
   assert_sql "$first_db" 'SELECT count(*) FROM provider_endpoints' '0'
 
   config_text="$(/bin/cat "$GOLDEN_CODEX_CONFIG")"
-  [[ "$config_text" == *'__USER_HOME__/.codex/models-modelhub-1m.json'* ]] \
-    || fail 'golden Codex config omits the portable home placeholder'
+  [[ "$config_text" != *'model_catalog_json'* ]] \
+    || fail 'golden Codex config overrides the official model catalog'
+  [[ "$config_text" == *'model_max_output_tokens = 128_000'* ]] \
+    || fail 'golden Codex config omits the probed output limit'
+  [[ "$config_text" == *'model_auto_compact_token_limit = 829_674'* ]] \
+    || fail 'golden Codex config omits the probed auto-compact limit'
+  [[ "$config_text" == *'model_context_window = 921_860'* ]] \
+    || fail 'golden Codex config omits the probed context window'
   [[ "$config_text" == *'https://aidp.bytedance.net/api/modelhub/online'* ]] \
     || fail 'golden Codex config omits the ModelHub upstream'
   [[ "$config_text" != *'/Users/'* ]] || fail 'golden Codex config contains a user path'

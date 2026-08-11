@@ -995,11 +995,17 @@ validate_golden_codex_template() {
     return 1
   fi
   placeholder_count="$(awk '{ count += gsub(/__USER_HOME__/, "") } END { print count + 0 }' "$file")"
-  if [[ "$placeholder_count" -lt 1 ]] \
+  if [[ "$placeholder_count" != "0" ]] \
     || ! grep -Fq -- 'model_provider = "modelhub"' "$file" \
     || ! grep -Fq -- 'base_url = "https://aidp.bytedance.net/api/modelhub/online"' "$file" \
     || ! grep -Fq -- 'env_key = "MODELHUB_AK"' "$file"; then
     die 'golden Codex config does not match the portable ModelHub contract'
+    return 1
+  fi
+  if LC_ALL=C grep -E -q \
+    '^[[:space:]]*model_catalog_json[[:space:]]*=' \
+    "$file"; then
+    die 'golden Codex config overrides the official model catalog'
     return 1
   fi
   if LC_ALL=C grep -E -i -q \
@@ -1679,7 +1685,6 @@ validate_codex_config_with_parser() {
 validate_merged_codex_config() {
   local file="$1"
   local user_home="$2"
-  local escaped_home
   local key
   local count
   local section_count
@@ -1688,16 +1693,13 @@ validate_merged_codex_config() {
     die "merged Codex config does not exist: $file"
     return 1
   fi
-  escaped_home="$(toml_escape_basic_string "$user_home")"
-
   for key in \
     model \
     review_model \
     model_provider \
     model_reasoning_effort \
     model_auto_compact_token_limit \
-    model_context_window \
-    model_catalog_json; do
+    model_context_window; do
     count="$(managed_root_key_count "$file" "$key")"
     if [[ "$count" != "1" ]]; then
       die "expected one top-level $key entry, found $count"
@@ -1715,8 +1717,8 @@ validate_merged_codex_config() {
     die "unresolved __USER_HOME__ placeholder in merged Codex config"
     return 1
   fi
-  if ! grep -Fq -- "model_catalog_json = \"$escaped_home/.codex/models-modelhub-1m.json\"" "$file"; then
-    die "merged Codex config does not reference the target user's model catalog"
+  if grep -Eq -- '^[[:space:]]*model_catalog_json[[:space:]]*=' "$file"; then
+    die "merged Codex config overrides the official model catalog"
     return 1
   fi
   if ! grep -Fq -- 'base_url = "https://aidp.bytedance.net/api/modelhub/online"' "$file"; then

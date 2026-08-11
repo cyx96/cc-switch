@@ -4,7 +4,6 @@ model_provider = "modelhub"
 model_reasoning_effort = "max"
 model_auto_compact_token_limit = 829674
 model_context_window = 921860
-model_catalog_json = "__USER_HOME__/.codex/models-modelhub-1m.json"
 
 [model_providers.modelhub]
 name = "modelhub"

@@ -93,9 +93,14 @@ main() {
   validate_input_file "$provider_meta" 'golden provider metadata' || return 1
   /usr/bin/jq empty "$provider_meta" || { die 'golden provider metadata is invalid'; return 1; }
 
-  if ! /usr/bin/grep -Fq -- '__USER_HOME__/.codex/models-modelhub-1m.json' "$provider_config" \
-    || ! /usr/bin/grep -Fq -- 'https://aidp.bytedance.net/api/modelhub/online' "$provider_config"; then
+  if ! /usr/bin/grep -Fq -- 'https://aidp.bytedance.net/api/modelhub/online' "$provider_config"; then
     die 'golden provider config is missing required portable ModelHub fields'
+    return 1
+  fi
+  if LC_ALL=C /usr/bin/grep -E -q \
+    '^[[:space:]]*model_catalog_json[[:space:]]*=' \
+    "$provider_config"; then
+    die 'golden provider config overrides the official model catalog'
     return 1
   fi
   if LC_ALL=C /usr/bin/grep -E -i -q \
