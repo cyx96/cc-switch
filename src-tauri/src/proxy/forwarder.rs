@@ -39,6 +39,32 @@ use tokio::sync::RwLock;
 
 const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
 
+fn should_apply_modelhub_compat(
+    app_type: &AppType,
+    endpoint: &str,
+    provider: &Provider,
+    is_copilot: bool,
+) -> bool {
+    if !matches!(app_type, AppType::Codex)
+        || is_copilot
+        || provider.id != super::modelhub_compat::PROVIDER_ID
+    {
+        return false;
+    }
+    let path = endpoint.split('?').next().unwrap_or(endpoint);
+    matches!(
+        path,
+        "/responses"
+            | "/v1/responses"
+            | "/v1/v1/responses"
+            | "/codex/v1/responses"
+            | "/responses/compact"
+            | "/v1/responses/compact"
+            | "/v1/v1/responses/compact"
+            | "/codex/v1/responses/compact"
+    )
+}
+
 fn codex_bearer_access_token(headers: &http::HeaderMap) -> Option<&str> {
     let authorization = headers
         .get(http::header::AUTHORIZATION)?
@@ -598,6 +624,110 @@ impl RequestForwarder {
                         Some(ProviderType::Claude | ProviderType::ClaudeAuth)
                     );
                     let mut signature_rectifier_non_retryable_client_error = false;
+
+                    if should_apply_modelhub_compat(app_type, endpoint, provider, false)
+                        && super::modelhub_compat::is_invalid_encrypted_content_error(&e)
+                    {
+                        let removed = super::modelhub_compat::remove_rejected_encrypted_state_items(
+                            &mut provider_body,
+                        );
+                        if removed > 0 {
+                            log::warn!(
+                                "[{app_type_str}] [ModelHubCompat] invalid encrypted state detected; retrying same provider={} after removing {removed} rejected opaque state item(s)",
+                                provider.id
+                            );
+
+                            match self
+                                .forward(
+                                    app_type,
+                                    &method,
+                                    provider,
+                                    endpoint,
+                                    &provider_body,
+                                    &headers,
+                                    &extensions,
+                                    adapter.as_ref(),
+                                )
+                                .await
+                            {
+                                Ok((response, claude_api_format, outbound_model)) => {
+                                    log::info!(
+                                        "[{app_type_str}] [ModelHubCompat] encrypted state fallback succeeded"
+                                    );
+                                    self.record_success_result(
+                                        &provider.id,
+                                        app_type_str,
+                                        used_half_open_permit,
+                                    )
+                                    .await;
+
+                                    {
+                                        let mut current_providers =
+                                            self.current_providers.write().await;
+                                        current_providers.insert(
+                                            app_type_str.to_string(),
+                                            (provider.id.clone(), provider.name.clone()),
+                                        );
+                                    }
+
+                                    {
+                                        let mut status = self.status.write().await;
+                                        status.success_requests += 1;
+                                        status.last_error = None;
+                                        let should_switch =
+                                            self.current_provider_id_at_start.as_str()
+                                                != provider.id.as_str();
+                                        if should_switch {
+                                            status.failover_count += 1;
+                                            let fm = self.failover_manager.clone();
+                                            let ah = self.app_handle.clone();
+                                            let pid = provider.id.clone();
+                                            let pname = provider.name.clone();
+                                            let at = app_type_str.to_string();
+                                            tokio::spawn(async move {
+                                                let _ = fm
+                                                    .try_switch(ah.as_ref(), &at, &pid, &pname)
+                                                    .await;
+                                            });
+                                        }
+                                        if status.total_requests > 0 {
+                                            status.success_rate = status.success_requests as f32
+                                                / status.total_requests as f32
+                                                * 100.0;
+                                        }
+                                    }
+
+                                    return Ok(ForwardResult {
+                                        response,
+                                        provider: provider.clone(),
+                                        claude_api_format,
+                                        outbound_model,
+                                        connection_guard: None,
+                                    });
+                                }
+                                Err(retry_err) => {
+                                    log::warn!(
+                                        "[{app_type_str}] [ModelHubCompat] encrypted state fallback failed: {retry_err}"
+                                    );
+                                    if let Some(err) = self
+                                        .handle_rectifier_retry_failure(
+                                            retry_err,
+                                            provider,
+                                            app_type_str,
+                                            used_half_open_permit,
+                                            "ModelHub encrypted state fallback",
+                                            &mut last_error,
+                                            &mut last_provider,
+                                        )
+                                        .await
+                                    {
+                                        return Err(err);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
 
                     if self.media_retry_should_trigger(
                         adapter.name(),
@@ -2243,6 +2373,18 @@ impl RequestForwarder {
             ordered_headers.insert(name, value);
         }
 
+        if should_apply_modelhub_compat(app_type, endpoint, provider, is_copilot) {
+            if let Some(requested) = super::modelhub_compat::pin_supported_model(&mut filtered_body)
+            {
+                log::info!(
+                    "[{}] [ModelHubCompat] pinned unavailable requested_model={} to supported_model={}",
+                    app_type.as_str(),
+                    requested,
+                    super::modelhub_compat::SUPPORTED_MODEL,
+                );
+            }
+        }
+
         // 序列化请求体。GET/HEAD 是 idempotent/safe 方法，按 HTTP 语义不应携带 body；
         // 强行附带 JSON body 会让某些上游（如 Google Gemini 的 models.list）拒绝请求。
         let body_bytes = if matches!(method, &http::Method::GET | &http::Method::HEAD) {
@@ -2269,6 +2411,9 @@ impl RequestForwarder {
                 .and_then(|meta| meta.local_proxy_request_overrides.as_ref()),
             is_copilot,
         );
+        if should_apply_modelhub_compat(app_type, endpoint, provider, is_copilot) {
+            super::modelhub_compat::apply_sticky_session_headers(headers, &mut ordered_headers)?;
+        }
 
         // 托管 OAuth 的 workspace 由账号绑定决定，覆盖客户端或本地代理配置的旧值。
         if let Some(ref account_id) = codex_oauth_account_id {
@@ -3772,6 +3917,38 @@ mod tests {
             icon_color: None,
             in_failover_queue: false,
         }
+    }
+
+    #[test]
+    fn modelhub_encrypted_state_fallback_is_narrowly_gated() {
+        let mut provider = test_provider_with_type(None);
+        provider.id = super::super::modelhub_compat::PROVIDER_ID.to_string();
+
+        assert!(should_apply_modelhub_compat(
+            &AppType::Codex,
+            "/responses",
+            &provider,
+            false,
+        ));
+        assert!(!should_apply_modelhub_compat(
+            &AppType::Codex,
+            "/chat/completions",
+            &provider,
+            false,
+        ));
+        assert!(!should_apply_modelhub_compat(
+            &AppType::Codex,
+            "/responses",
+            &provider,
+            true,
+        ));
+        provider.id = "another-provider".to_string();
+        assert!(!should_apply_modelhub_compat(
+            &AppType::Codex,
+            "/responses",
+            &provider,
+            false,
+        ));
     }
 
     fn test_forwarder(
